@@ -1,0 +1,183 @@
+From a03db2e460d62f62e34f48b6cbbbfe4e4dc04c7d Mon Sep 17 00:00:00 2001
+From: t515 <t515@localhost>
+Date: Sun, 20 Dec 2026 18:01:48 +0000
+Subject: [PATCH] SM-T515: double tap to wake, boot when plugged in, keep the
+ boot ramdisk, hypervisor protection off
+
+---
+ .../arm64/configs/exynos7885-gta3xl_defconfig | 10 ++--
+ .../input/touchscreen/stm_fts1ba90a/fts_ts.c  | 49 +++++++++++++++++++
+ .../input/touchscreen/stm_fts1ba90a/fts_ts.h  |  3 ++
+ drivers/staging/samsung/sec_batt.c            |  5 +-
+ init/initramfs.c                              |  3 +-
+ init/main.c                                   |  8 +++
+ 6 files changed, 70 insertions(+), 8 deletions(-)
+
+diff --git a/arch/arm64/configs/exynos7885-gta3xl_defconfig b/arch/arm64/configs/exynos7885-gta3xl_defconfig
+index b66c4990..14bb0796 100644
+--- a/arch/arm64/configs/exynos7885-gta3xl_defconfig
++++ b/arch/arm64/configs/exynos7885-gta3xl_defconfig
+@@ -513,11 +513,11 @@ CONFIG_TIMA=y
+ CONFIG_TIMA_LKMAUTH=y
+ CONFIG_TIMA_LKM_BLOCK=y
+ # CONFIG_TIMA_LKMAUTH_CODE_PROT is not set
+-CONFIG_UH=y
+-CONFIG_UH_RKP=y
+-CONFIG_RKP_KDP=y
+-CONFIG_RKP_NS_PROT=y
+-CONFIG_RKP_DMAP_PROT=y
++# CONFIG_UH is not set
++# CONFIG_UH_RKP is not set
++# CONFIG_RKP_KDP is not set
++# CONFIG_RKP_NS_PROT is not set
++# CONFIG_RKP_DMAP_PROT is not set
+ # CONFIG_BUILD_ARM64_APPENDED_DTB_IMAGE is not set
+ 
+ #
+diff --git a/drivers/input/touchscreen/stm_fts1ba90a/fts_ts.c b/drivers/input/touchscreen/stm_fts1ba90a/fts_ts.c
+index 6b6101b9..f8f3d6a4 100644
+--- a/drivers/input/touchscreen/stm_fts1ba90a/fts_ts.c
++++ b/drivers/input/touchscreen/stm_fts1ba90a/fts_ts.c
+@@ -44,6 +44,8 @@
+ #include <linux/regulator/consumer.h>
+ #include <linux/of_gpio.h>
+ #include <linux/input/mt.h>
++#include <linux/fb.h>
++#include "../../../video/fbdev/exynos/dpu_7885/decon_notify.h"
+ #ifdef CONFIG_SEC_SYSFS
+ #include <linux/sec_sysfs.h>
+ #endif
+@@ -2545,6 +2547,48 @@ static void fts_set_input_prop(struct fts_ts_info *info, struct input_dev *dev,
+ 	input_set_drvdata(dev, info);
+ }
+ 
++
++static void fts_decon_work(struct work_struct *work)
++{
++	struct fts_ts_info *info = container_of(work, struct fts_ts_info, decon_work);
++	int blank = READ_ONCE(info->decon_blank_pending);
++
++	if (!info->probe_done || info->shutdown_is_on_going || !info->info_work_done)
++		return;
++
++	if (blank == FB_BLANK_POWERDOWN) {
++		input_info(true, &info->client->dev, "%s: display off (lowpower_flag=%d)\n",
++				__func__, info->lowpower_flag);
++		cancel_delayed_work(&info->reset_work);
++		fts_stop_device(info, info->lowpower_flag);
++	} else if (blank == FB_BLANK_UNBLANK) {
++		input_info(true, &info->client->dev, "%s: display on\n", __func__);
++		fts_start_device(info);
++	}
++}
++
++static int fts_decon_notifier_cb(struct notifier_block *nb,
++		unsigned long event, void *data)
++{
++	struct fts_ts_info *info = container_of(nb, struct fts_ts_info, decon_nb);
++	struct fb_event *evdata = data;
++	int blank;
++
++	if (event != FB_EVENT_BLANK && event != DECON_EVENT_DOZE)
++		return NOTIFY_DONE;
++	if (!evdata || !evdata->data)
++		return NOTIFY_DONE;
++	if (evdata->info && evdata->info->node != 0)
++		return NOTIFY_DONE;
++
++	blank = *(int *)evdata->data;
++	if (blank == FB_BLANK_POWERDOWN || blank == FB_BLANK_UNBLANK) {
++		WRITE_ONCE(info->decon_blank_pending, blank);
++		schedule_work(&info->decon_work);
++	}
++	return NOTIFY_DONE;
++}
++
+ static int fts_probe(struct i2c_client *client, const struct i2c_device_id *idp)
+ {
+ 	int retval;
+@@ -2760,6 +2804,9 @@ static int fts_probe(struct i2c_client *client, const struct i2c_device_id *idp)
+ 
+ 	device_init_wakeup(&client->dev, true);
+ 	info->probe_done = true;
++	INIT_WORK(&info->decon_work, fts_decon_work);
++	info->decon_nb.notifier_call = fts_decon_notifier_cb;
++	decon_register_notifier(&info->decon_nb);
+ 
+ 
+ #ifdef FTS_SUPPORT_SPONGELIB
+@@ -2852,6 +2899,8 @@ static int fts_remove(struct i2c_client *client)
+ 	free_irq(info->client->irq, info);
+ 
+ 	cancel_delayed_work_sync(&info->work_read_info);
++	decon_unregister_notifier(&info->decon_nb);
++	cancel_work_sync(&info->decon_work);
+ 	flush_delayed_work(&info->work_read_info);
+ 
+ 
+diff --git a/drivers/input/touchscreen/stm_fts1ba90a/fts_ts.h b/drivers/input/touchscreen/stm_fts1ba90a/fts_ts.h
+index f2bff098..ad9775dd 100644
+--- a/drivers/input/touchscreen/stm_fts1ba90a/fts_ts.h
++++ b/drivers/input/touchscreen/stm_fts1ba90a/fts_ts.h
+@@ -577,6 +577,9 @@ struct fts_ts_info {
+ #endif
+ 	struct mutex lock;
+ 	bool probe_done;
++	struct notifier_block decon_nb;
++	struct work_struct decon_work;
++	int decon_blank_pending;
+ #ifdef SEC_TSP_FACTORY_TEST
+ 	struct sec_cmd_data sec;
+ 	int SenseChannelLength;
+diff --git a/drivers/staging/samsung/sec_batt.c b/drivers/staging/samsung/sec_batt.c
+index 71ed3910..2cccb822 100644
+--- a/drivers/staging/samsung/sec_batt.c
++++ b/drivers/staging/samsung/sec_batt.c
+@@ -24,11 +24,12 @@ EXPORT_SYMBOL(charging_night_mode);
+ static int sec_bat_is_lpm_check(char *str)
+ {
+ 	if (strncmp(str, "charger", 7) == 0)
+-		lpcharge = 1;
++		pr_info("%s: charger mode overridden to normal OS boot\n", __func__);
++	lpcharge = 0;
+ 
+ 	pr_info("%s: Low power charging mode: %d\n", __func__, lpcharge);
+ 
+-	return lpcharge;
++	return 0;
+ }
+ __setup("androidboot.mode=", sec_bat_is_lpm_check);
+ 
+diff --git a/init/initramfs.c b/init/initramfs.c
+index 52059169..fd2e9c2f 100644
+--- a/init/initramfs.c
++++ b/init/initramfs.c
+@@ -612,7 +612,8 @@ static int __init skip_initramfs_param(char *str)
+ {
+ 	if (*str)
+ 		return 0;
+-	do_skip_initramfs = 1;
++	/* SM-T515: always unpack the boot ramdisk, Magisk lives there */
++	do_skip_initramfs = 0;
+ 	return 1;
+ }
+ __setup("skip_initramfs", skip_initramfs_param);
+diff --git a/init/main.c b/init/main.c
+index 1bbc177d..c23802a6 100644
+--- a/init/main.c
++++ b/init/main.c
+@@ -416,6 +416,14 @@ static inline void smp_prepare_cpus(unsigned int maxcpus) { }
+  */
+ static void __init setup_command_line(char *command_line)
+ {
++	{
++		/* SM-T515: boot straight to Android OS when plugged in (no offline charger mode). */
++		char *p;
++		while ((p = strstr(boot_command_line, "androidboot.mode=charger")) != NULL)
++			memcpy(p + 17, "unknown", 7);
++		while ((p = strstr(command_line, "androidboot.mode=charger")) != NULL)
++			memcpy(p + 17, "unknown", 7);
++	}
+ 	saved_command_line =
+ 		memblock_virt_alloc(strlen(boot_command_line) + 1, 0);
+ 	initcall_command_line =

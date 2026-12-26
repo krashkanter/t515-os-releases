@@ -36,6 +36,18 @@ Each package contains `boot.img`, `system.img` and `vbmeta.img`.
 ## Sources
 
 - Android: [AOSP](https://source.android.com) `android17-qpr2-release` and [TrebleDroid](https://github.com/TrebleDroid)
-- Kernel (GPL-2.0): based on [timyr5261-sudo/sm-t515-kernel-source](https://github.com/timyr5261-sudo/sm-t515-kernel-source) at `083d4d5bc306e3d71b17af266e64566d230f4833`
+- Kernel (GPL-2.0): 4.4.177, used by both releases. Base: [timyr5261-sudo/sm-t515-kernel-source](https://github.com/timyr5261-sudo/sm-t515-kernel-source) at `083d4d5bc306e3d71b17af266e64566d230f4833`. The changes and the build configuration are in [`kernel/`](kernel).
+
+To get the exact kernel source:
+
+```sh
+git clone https://github.com/timyr5261-sudo/sm-t515-kernel-source
+cd sm-t515-kernel-source
+git checkout 083d4d5bc306e3d71b17af266e64566d230f4833
+git am ../t515-os-releases/kernel/*.patch
+cp ../t515-os-releases/kernel/out.config .config
+```
+
+The patch adds double tap to wake, starts Android when the tablet is plugged in while off, always unpacks the boot ramdisk, and turns off Samsung's hypervisor protection (RKP/KDP).
 
 Not affiliated with Samsung or Google.
